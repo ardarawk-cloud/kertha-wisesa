@@ -47,7 +47,7 @@ async function handleApi(r,e){
  if(u.origin!==ORIGIN)return err(403,'Gunakan domain resmi');
  if(m!=='GET'&&m!=='HEAD'&&r.headers.get('Origin')!==ORIGIN)return err(403,'Origin tidak sah');
  const ip=clean(r.headers.get('CF-Connecting-IP'),80)||'unknown';
- if(p==='/api/health'&&m==='GET'){await q(e,'SELECT 1 AS ok').first();await e.PHOTOS.list({limit:1});await q(e,'SELECT COUNT(*) AS n FROM officers').first();await q(e,'SELECT COUNT(*) AS n FROM srikandi').first();await q(e,'SELECT COUNT(*) AS n FROM athlete_contacts').first();return j({officers:true,ok:true,version:'0.3.19',database:'connected',photos:'connected',registration:false,admin_only:true})}
+ if(p==='/api/health'&&m==='GET'){await q(e,'SELECT 1 AS ok').first();await e.PHOTOS.list({limit:1});await q(e,'SELECT COUNT(*) AS n FROM officers').first();await q(e,'SELECT COUNT(*) AS n FROM srikandi').first();await q(e,'SELECT COUNT(*) AS n FROM athlete_contacts').first();return j({officers:true,ok:true,version:'0.3.20',database:'connected',photos:'connected',registration:false,admin_only:true})}
  if(p==='/api/status'&&m==='GET'){let a=await q(e,"SELECT 1 AS ok FROM accounts WHERE role='super_admin' AND enabled=1 LIMIT 1").first();return j({admin_ready:!!a,registration_open:false,admin_only:true})}
 
  if(p==='/api/public/organization'&&m==='GET'){
@@ -113,12 +113,60 @@ async function handleApi(r,e){
  if(p==='/api/directory/card-photo'&&m==='POST'){
   if(!['super_admin','admin'].includes(a.role))return err(403,'Akses ditolak');
   let f=await r.formData(),kind=f.get('kind'),ref=String(f.get('record_ref')||''),op=f.get('op');
-  if(!['athletes','officers','srikandi'].includes(kind)||!(kind==='officers'?/^d?[1-9]\d*$/:/^[1-9]\d*$/).test(ref)||!['get','save','replace','reset'].includes(op))return err(400,'Data tidak valid');
+  if(!['athletes','officers','srikandi'].includes(kind)||!(kind==='officers'?/^d?[1-9]\d*$/:/^[1-9]\d*$/).test(ref)||!['get','save','replace','reset','profile'].includes(op))return err(400,'Data tidak valid');
   let table=kind==='srikandi'?'srikandi':kind==='officers'&&ref.startsWith('d')?'officer_direct':'members',id=Number(ref.replace(/^d/,''));
   if(!Number.isSafeInteger(id))return err(400,'Identitas tidak valid');
-  if(kind==='officers'&&!ref.startsWith('d')){let o=await q(e,'SELECT member_id FROM officers WHERE id=? AND unit_id=?',id,a.unit_id).first();if(!o)return err(404,'Pengurus tidak ditemukan');id=o.member_id}
-  let row=await q(e,'SELECT id,photo_key FROM '+table+' WHERE id=? AND unit_id=?',id,a.unit_id).first();if(!row)return err(404,'Data tidak ditemukan');
-  if(op==='get'){let crop=await q(e,'SELECT zoom,pan_x,pan_y FROM card_photo_crop WHERE unit_id=? AND kind=? AND record_ref=?',a.unit_id,kind,ref).first();return j({crop:crop||null})}
+  let linked=null;
+  if(kind==='officers'&&!ref.startsWith('d')){linked=await q(e,'SELECT id,member_id,position,term_start,term_end FROM officers WHERE id=? AND unit_id=?',id,a.unit_id).first();if(!linked)return err(404,'Pengurus tidak ditemukan');id=linked.member_id}
+  let row=await q(e,'SELECT * FROM '+table+' WHERE id=? AND unit_id=?',id,a.unit_id).first();if(!row)return err(404,'Data tidak ditemukan');
+  let contact=kind==='athletes'?await q(e,'SELECT phone,relationship FROM athlete_contacts WHERE member_id=?',id).first():null;
+  if(op==='get'){let crop=await q(e,'SELECT zoom,pan_x,pan_y FROM card_photo_crop WHERE unit_id=? AND kind=? AND record_ref=?',a.unit_id,kind,ref).first();let fields=kind==='athletes'?['full_name','birth_place','birth_date','gender','address','whatsapp','joined_year','belt','guardian_name','emergency_contact','member_no']:kind==='srikandi'?['full_name','whatsapp','category','joined_year','member_no']:['full_name','whatsapp'];let profile=Object.fromEntries(fields.map(k=>[k,row[k]??'']));if(kind==='officers'){let o=linked||row;Object.assign(profile,{position:o.position,term_start:o.term_start,term_end:o.term_end})}return j({crop:crop||null,profile,card_contact:contact})}
+  if(op==='profile'){
+   const value=(k,n)=>{let v=f.get(k);return typeof v==='string'&&v.trim().length<=n&&!/[\x00-\x1f\x7f]/.test(v)?v.trim():null};
+   const name=value('full_name',120)?.replace(/\s+/g,' ').toUpperCase(),wa=value('whatsapp',25);
+   if(!name||name.length>120||!wa||!/^\+?[0-9]{8,16}$/.test(wa))return err(400,'Periksa nama dan nomor WhatsApp');
+   const dateOk=v=>typeof v==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(v)&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString().slice(0,10)===v;
+   const today=new Date().toLocaleDateString('sv-SE',{timeZone:'Asia/Makassar'}),yearNow=Number(today.slice(0,4)),cutoff=(yearNow-18)+today.slice(4);
+   let statements=[],fields={full_name:name,whatsapp:wa},minor=false;
+   if(kind==='athletes'){
+    const place=value('birth_place',100),date=value('birth_date',10),gender=value('gender',20),address=value('address',400),belt=value('belt',60),guardian=value('guardian_name',120),emergency=value('emergency_contact',100),year=Number(f.get('joined_year'));
+    if(!place||!dateOk(date)||date>today||date<'1900-01-01'||!['Laki-laki','Perempuan'].includes(gender)||!address||!belt||guardian===null||!emergency||!Number.isInteger(year)||year<1940||year>yearNow)return err(400,'Periksa data atlet');
+    if(row.member_no&&year!==row.joined_year)return err(400,'Tahun bergabung terkunci setelah nomor diterbitkan');
+    minor=date>cutoff;
+    if(minor&&(!guardian||(!(row.guardian_consent_at&&row.guardian_name===guardian&&row.birth_date===date)&&f.get('guardian_consent')!=='yes')))return err(400,'Persetujuan wali diperlukan untuk data anak');
+    Object.assign(fields,{birth_place:place,birth_date:date,gender,address,belt,guardian_name:guardian||null,emergency_contact:emergency,joined_year:year});
+    if(minor&&f.get('guardian_consent')==='yes')fields.guardian_consent_at=new Date().toISOString();
+    const phone=value('card_phone',25),relationship=value('card_relationship',60);
+    if(phone===null||relationship===null)return err(400,'Kontak kartu tidak valid');
+    if(phone){if(!/^\+?[0-9]{8,16}$/.test(phone)||!['Orang tua','Wali','Keluarga','Pengurus KW','Pelatih'].includes(relationship))return err(400,'Periksa kontak darurat kartu');
+     if(!contact||phone!==contact.phone||relationship!==contact.relationship){if(f.get('card_consent')!=='yes')return err(400,'Persetujuan pemilik kontak darurat diperlukan');statements.push(q(e,'INSERT INTO athlete_contacts(member_id,phone,relationship,consent_at) VALUES(?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET phone=excluded.phone,relationship=excluded.relationship,consent_at=excluded.consent_at',id,phone,relationship,new Date().toISOString()))}
+    }else if(contact)return err(400,'Kontak darurat kartu yang sudah ada tidak boleh dikosongkan');
+    if(minor){statements.push(q(e,"DELETE FROM public_member_approvals WHERE unit_id=? AND kind='athletes' AND member_id=?",a.unit_id,id),q(e,"DELETE FROM public_officer_approvals WHERE unit_id=? AND officer_ref IN (SELECT CAST(id AS TEXT) FROM officers WHERE member_id=? AND unit_id=?)",a.unit_id,id,a.unit_id),q(e,"DELETE FROM public_photo_approvals WHERE unit_id=? AND ((kind='athletes' AND record_ref=?) OR (kind='officers' AND record_ref IN (SELECT CAST(id AS TEXT) FROM officers WHERE member_id=? AND unit_id=?)))",a.unit_id,String(id),id,a.unit_id))}
+   }else if(kind==='srikandi'){
+    const category=value('category',80),year=Number(f.get('joined_year'));if(!['Istri pengurus','Ibu atlet','Keluarga besar KW','Anggota Srikandi'].includes(category)||!Number.isInteger(year)||year<1940||year>yearNow)return err(400,'Periksa kategori dan tahun bergabung');
+    if(row.member_no&&year!==row.joined_year)return err(400,'Tahun bergabung terkunci setelah nomor diterbitkan');Object.assign(fields,{category,joined_year:year});
+   }else{
+    const position=value('position',80),start=value('term_start',10),end=value('term_end',10),old=linked||row;if(!position||!dateOk(start)||!dateOk(end)||start>end)return err(400,'Periksa jabatan dan masa bakti');
+    if(!linked&&start.slice(0,4)!==old.term_start.slice(0,4))return err(400,'Tahun awal masa bakti terkunci karena bagian dari ID pengurus');
+    if(linked)statements.push(q(e,'UPDATE officers SET position=?,term_start=?,term_end=? WHERE id=? AND unit_id=?',position,start,end,linked.id,a.unit_id));else Object.assign(fields,{position,term_start:start,term_end:end});
+   }
+   const cropMode=f.get('crop_mode');if(!['keep','save','reset'].includes(cropMode))return err(400,'Mode foto tidak valid');
+   let zoom=Number(f.get('zoom')),px=Number(f.get('pan_x')),py=Number(f.get('pan_y'));
+   if(cropMode==='save'&&(!Number.isFinite(zoom)||zoom<1||zoom>3||!Number.isFinite(px)||px<0||px>1||!Number.isFinite(py)||py<0||py>1))return err(400,'Pengaturan crop tidak valid');
+   let file=f.get('photo'),newKey=null;
+   if(file&&typeof file.arrayBuffer==='function'&&file.size>0){
+    if(f.get('photo_consent')!=='yes')return err(400,'Persetujuan penggantian foto diperlukan');
+    let img=await validatedImage(file);if(!img)return err(400,'Gunakan JPG, PNG atau WebP maksimal 2 MB');
+    newKey=rand();const put=await photo(e,newKey,'PUT',img.bytes,img.type);if(!put.ok)return err(503,'Penyimpanan foto belum tersedia');fields.photo_key=newKey;
+    statements.push(q(e,'DELETE FROM public_photo_approvals WHERE unit_id=? AND kind=? AND record_ref=?',a.unit_id,kind,ref));
+    if(table==='members'){statements.push(q(e,"DELETE FROM public_photo_approvals WHERE unit_id=? AND ((kind='athletes' AND record_ref=?) OR (kind='officers' AND record_ref IN (SELECT CAST(id AS TEXT) FROM officers WHERE member_id=? AND unit_id=?)))",a.unit_id,String(id),id,a.unit_id),q(e,"DELETE FROM card_photo_crop WHERE unit_id=? AND ((kind='athletes' AND record_ref=?) OR (kind='officers' AND record_ref IN (SELECT CAST(id AS TEXT) FROM officers WHERE member_id=? AND unit_id=?)))",a.unit_id,String(id),id,a.unit_id))}
+   }
+   if(cropMode==='reset'||(newKey&&cropMode==='keep'))statements.push(q(e,'DELETE FROM card_photo_crop WHERE unit_id=? AND kind=? AND record_ref=?',a.unit_id,kind,ref));
+   if(cropMode==='save')statements.push(q(e,'INSERT INTO card_photo_crop(unit_id,kind,record_ref,zoom,pan_x,pan_y) VALUES(?,?,?,?,?,?) ON CONFLICT(unit_id,kind,record_ref) DO UPDATE SET zoom=excluded.zoom,pan_x=excluded.pan_x,pan_y=excluded.pan_y',a.unit_id,kind,ref,zoom,px,py));
+   const keys=Object.keys(fields);statements.unshift(q(e,'UPDATE '+table+' SET '+keys.map(k=>k+'=?').join(',')+' WHERE id=? AND unit_id=?',...keys.map(k=>fields[k]),id,a.unit_id));statements.push(q(e,'INSERT INTO audit_log(actor_id,unit_id,action,target_id) VALUES(?,?,?,?)',a.id,a.unit_id,'edit_profile:'+kind,ref));
+   try{await e.DB.batch(statements)}catch(ex){if(newKey)await photo(e,newKey,'DELETE');return err(503,'Profil gagal disimpan')}
+   return j({ok:true,publication_requires_review:!!newKey});
+  }
   let reset=q(e,'DELETE FROM card_photo_crop WHERE unit_id=? AND kind=? AND record_ref=?',a.unit_id,kind,ref);
   let audit=q(e,'INSERT INTO audit_log(actor_id,unit_id,action,target_id) VALUES(?,?,?,?)',a.id,a.unit_id,'card_photo:'+op+':'+kind,ref);
   if(op==='reset'){await e.DB.batch([reset,audit]);return j({ok:true})}
